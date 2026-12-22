@@ -1,0 +1,30 @@
+[project]
+name = "multi-task-distilbert"
+version = "0.1.0"
+description = "Long-document multi-task binary classification with DistilBERT, LoRA and attention pooling"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "mlflow>=3.19.0",
+    "openpyxl>=3.1.5",
+    "pandas>=3.1.2",
+    "peft>=0.22.0",
+    "scikit-learn>=1.10.0",
+    "torch>=2.16.0",
+    "transformers>=5.27.1",
+]
+
+[tool.uv]
+# Flat scripts, not an installable package
+package = false
+
+# CUDA build on Windows/Linux (also runs on CPU); macOS falls back to PyPI
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu134", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true

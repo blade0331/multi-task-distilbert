@@ -1,10 +1,12 @@
+import os
+
 import torch
 from torch.utils.data import DataLoader
 import mlflow
 import mlflow.pytorch
 from dataset import LongDocDataset
 from collate import collate_longdoc
-from model import LongDocClassifier
+from model import LongDocClassifier, get_device, save_checkpoint
 from config import LongDocConfig
 from sklearn.metrics import accuracy_score, roc_auc_score
 
@@ -35,6 +37,34 @@ def build_dataset(df: pd.DataFrame):
     return train.dropna(), test.dropna(), val.dropna()
 
 
+def evaluate(model, dataloader, loss_fn):
+    """Loss over the whole dataloader, plus accuracy and AUC per task."""
+    model.eval()
+    logits, labels, tasks = [], [], []
+
+    with torch.no_grad():
+        for batch in dataloader:
+            out = model(batch)
+            logits.append(out["logits"].cpu())
+            labels.append(out["labels"].cpu())
+            tasks.append(batch["task_ids"])
+
+    logits, labels, tasks = torch.cat(logits), torch.cat(labels), torch.cat(tasks)
+    probs = torch.sigmoid(logits)
+    metrics = {"val_loss": loss_fn(logits, labels).item()}
+
+    for task_id in tasks.unique().tolist():
+        y_true = labels[tasks == task_id].numpy()
+        y_prob = probs[tasks == task_id].numpy()
+
+        metrics[f"val_acc_task_{task_id}"] = accuracy_score(y_true, y_prob >= 0.5)
+        # AUC is undefined when only one class is present
+        if len(set(y_true)) == 2:
+            metrics[f"val_auc_task_{task_id}"] = roc_auc_score(y_true, y_prob)
+
+    return metrics
+
+
 def main():
     df = pd.read_excel("data/Dataset.xlsx")
 
@@ -56,10 +86,6 @@ def main():
         val["TaskId"].tolist(),
     )
 
-    texts = train["Text"].tolist()
-    labels = train["Label"].tolist()
-    task_ids = train["TaskId"].tolist()
-
     config = LongDocConfig()
 
     train_dataset = LongDocDataset(train_texts, train_labels, train_task_ids)
@@ -70,73 +96,42 @@ def main():
     test_dataloader = DataLoader(test_dataset, batch_size=2, collate_fn=collate_longdoc)
     val_dataloader = DataLoader(val_dataset, batch_size=2, collate_fn=collate_longdoc)
 
+    # Keep local runs out of experiments/mlflow.db, which is tracked in git
+    if not os.environ.get("MLFLOW_TRACKING_URI"):
+        mlflow.set_tracking_uri("sqlite:///experiments/mlflow_local.db")
     mlflow.set_experiment("longdoc_multitask_classifier")
 
-    model = LongDocClassifier(config, task_ids=[1, 2, 3])
+    device = get_device()
+    print(f"device: {device}")
+
+    task_ids = [1, 2, 3]
+    model = LongDocClassifier(config, task_ids=task_ids).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr)
     loss_fn = torch.nn.BCEWithLogitsLoss()
 
     with mlflow.start_run():
         mlflow.log_params(config.__dict__)
 
-    model.train()
+        step = 0
+        for epoch in range(config.epochs):
+            model.train()
 
-    for step, batch in enumerate(train_dataloader):
-        out = model(batch)
-        logits = out["logits"].detach().cpu()
-        labels = out["labels"].detach().cpu()
-        tasks = batch["task_ids"].detach().cpu()
-
-        eval_loss = loss_fn(logits, labels)
-
-        probs = torch.sigmoid(logits)
-
-        task_preds = {}
-        task_labels = {}
-
-        for p, y, t in zip(probs, labels, tasks):
-            t = int(t.item())
-            task_preds.setdefault(t, []).append(p.item())
-            task_labels.setdefault(t, []).append(y.item())
-
-        loss = loss_fn(out["logits"], out["labels"])
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-
-        # ---- Evaluation (Task-wise) ----
-        model.eval()
-        eval_losses = []
-
-        with torch.no_grad():
-            for batch in val_dataloader:
+            for batch in train_dataloader:
                 out = model(batch)
-                eval_loss = loss_fn(out["logits"], out["labels"])
-                eval_losses.append(eval_loss.item())
+                loss = loss_fn(out["logits"], out["labels"])
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
 
-        avg_eval_loss = sum(eval_losses) / len(eval_losses)
-        mlflow.log_metric("val_loss", avg_eval_loss)
+                mlflow.log_metric("train_loss", loss.item(), step=step)
+                step += 1
 
-        # ---- Task-wise metrics ----
-        for task_id in task_preds:
-            y_true = task_labels[task_id]
-            y_prob = task_preds[task_id]
-            y_pred = [1 if p >= 0.5 else 0 for p in y_prob]
+            val_metrics = evaluate(model, val_dataloader, loss_fn)
+            mlflow.log_metrics(val_metrics, step=step)
+            print(f"epoch {epoch + 1}/{config.epochs}: {val_metrics}")
 
-            acc = accuracy_score(y_true, y_pred)
-            try:
-                auc = roc_auc_score(y_true, y_prob)
-            except ValueError:
-                auc = float("nan")
-
-            mlflow.log_metric(f"val_acc_task_{task_id}", acc)
-            mlflow.log_metric(f"val_auc_task_{task_id}", auc)
-        mlflow.log_metric("val_loss", avg_eval_loss)
-
-        # mlflow.pytorch.log_model(model, artifact_path="model")
-        mlflow.log_metric("train_loss", loss.item(), step=step)
-
-        
+        save_checkpoint(model, config, task_ids, config.checkpoint_path)
+        print(f"saved {config.checkpoint_path}")
 
 
 if __name__ == "__main__":

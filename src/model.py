@@ -1,3 +1,5 @@
+from dataclasses import asdict
+
 import torch
 import torch.nn as nn
 from transformers import DistilBertModel
@@ -27,7 +29,7 @@ class LongDocClassifier(nn.Module):
             r=8,
             lora_alpha=16,
             lora_dropout=0.05,
-            target_modules=["q_lin", "k_lin", "v_lin", "ffn_lin"],
+            target_modules=["q_lin", "k_lin", "v_lin", "lin1", "lin2"],
         )
 
         self.encoder = get_peft_model(base_encoder, lora_config)
@@ -72,3 +74,30 @@ class LongDocClassifier(nn.Module):
             "logits": torch.stack(logits).squeeze(-1),
             "labels": batch["labels"].to(device),
         }
+
+
+def get_device():
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def save_checkpoint(model, config: LongDocConfig, task_ids, path):
+    """Save only the trained weights; the frozen base encoder is re-downloaded on load."""
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    state = {n: t.cpu() for n, t in model.state_dict().items() if n in trainable}
+    torch.save(
+        {"config": asdict(config), "task_ids": list(task_ids), "state_dict": state},
+        path,
+    )
+
+
+def load_checkpoint(path, device=None):
+    """Return (model, task_ids) with the model in eval mode."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    model = LongDocClassifier(LongDocConfig(**ckpt["config"]), ckpt["task_ids"])
+
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    if trainable != set(ckpt["state_dict"]):
+        raise ValueError(f"{path} does not match the current model; retrain it")
+    model.load_state_dict(ckpt["state_dict"], strict=False)
+
+    return model.to(device or get_device()).eval(), ckpt["task_ids"]
