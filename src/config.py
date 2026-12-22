@@ -9,3 +9,5 @@ class LongDocConfig:
     shared_dim: int = 512
     dropout: float = 0.2
     lr: float = 5e-4
+    epochs: int = 1
+    checkpoint_path: str = "model.pt"
