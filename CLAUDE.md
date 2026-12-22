@@ -31,6 +31,7 @@ There are no tests or linter. To check a change, run both scripts.
 
 ## Known limitations
 
+- `data/Dataset.xlsx` is a dummy dataset for demonstrating the pipeline, so expect poor metrics. They say nothing about how good the model is.
 - `train.py` trains tasks 1-3 only, on the first 20 rows, with no split seed. Validation is about 4 documents per task, so its metrics are very noisy.
 - The training loader doesn't shuffle, so batches arrive grouped by task.
 - The test split is built but never evaluated.
